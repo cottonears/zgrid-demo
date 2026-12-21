@@ -38,32 +38,26 @@ pub const OctagonInfo = struct {
     radius: f32,
     colour: Colour,
 
-    const poly_indexes = [_]c_int{
-        1, 2, 0,
-        2, 3, 0,
-        3, 7, 0,
-        3, 4, 7,
-        4, 6, 7,
-        4, 5, 6,
+    // Octagons are drawn as a single triangle, with a texture masking off the area outside.
+    // SDL copies every vertex, so this is much cheaper than drawing six triangles.
+    // This is the smallest equilateral triangle that contains the unit circle.
+    const triangle_verts = [3][2]f32{ .{ 0, -2 }, .{ @sqrt(3.0), 1 }, .{ -@sqrt(3.0), 1 } };
+    const mask_size = 128;
+    const mask_extent = 1.1; // half-width of the mask texture, in units of the octagon's radius
+    const triangle_uvs: [3][2]f32 = blk: {
+        var uvs: [3][2]f32 = undefined;
+        for (&uvs, triangle_verts) |*uv, v| {
+            for (uv, v) |*t, p| t.* = 0.5 + 0.5 * p / mask_extent;
+        }
+        break :blk uvs;
     };
 
-    const vert_cos_thetas: [8]f32 = blk: {
-        var values: [8]f32 = undefined;
-        for (0..8) |i| {
-            const theta_i: f32 = @as(f32, @floatFromInt(i)) * std.math.pi / 4.0;
-            values[i] = std.math.cos(theta_i);
-        }
-        break :blk values;
-    };
-
-    const vert_sin_thetas: [8]f32 = blk: {
-        var values: [8]f32 = undefined;
-        for (0..8) |i| {
-            const theta_i: f32 = @as(f32, @floatFromInt(i)) * std.math.pi / 4.0;
-            values[i] = std.math.sin(theta_i);
-        }
-        break :blk values;
-    };
+    /// Checks if a point is inside an octagon with unit radius and vertices on the axes.
+    fn containsPoint(x: f32, y: f32) bool {
+        const max = @max(@abs(x), @abs(y));
+        const min = @min(@abs(x), @abs(y));
+        return max + (@sqrt(2.0) - 1.0) * min <= 1.0;
+    }
 };
 
 pub const RegularPolyInfo = struct {
@@ -94,6 +88,8 @@ pub const Request = union(enum) {
 
 var window: *c.SDL_Window = undefined;
 var renderer: *c.SDL_Renderer = undefined;
+var octagon_mask: *c.SDL_Texture = undefined;
+var batch_texture: ?*c.SDL_Texture = null; // texture used by the queued geometry
 var vertices: std.ArrayList(c.SDL_Vertex) = undefined;
 var indices: std.ArrayList(c_int) = undefined;
 var prev_space_down: bool = false;
@@ -123,13 +119,47 @@ pub fn init(
         return error.SDLInitFailed;
     }
 
+    octagon_mask = try createOctagonMask();
+
     vertices = try std.ArrayList(c.SDL_Vertex).initCapacity(allocator, max_vertices);
     errdefer vertices.deinit(allocator);
     indices = try std.ArrayList(c_int).initCapacity(allocator, 3 * max_vertices);
     errdefer indices.deinit(allocator);
 }
 
+fn createOctagonMask() !*c.SDL_Texture {
+    const size = OctagonInfo.mask_size;
+    var pixels: [size * size]Colour = undefined;
+    for (&pixels, 0..) |*pixel, i| {
+        const scale = 2.0 * OctagonInfo.mask_extent / @as(f32, size);
+        const x = (@as(f32, @floatFromInt(i % size)) + 0.5) * scale - OctagonInfo.mask_extent;
+        const y = (@as(f32, @floatFromInt(i / size)) + 0.5) * scale - OctagonInfo.mask_extent;
+        const alpha: u8 = if (OctagonInfo.containsPoint(x, y)) 255 else 0;
+        pixel.* = .{ .r = 255, .g = 255, .b = 255, .a = alpha };
+    }
+    const texture = c.SDL_CreateTexture(
+        renderer,
+        c.SDL_PIXELFORMAT_RGBA32,
+        c.SDL_TEXTUREACCESS_STATIC,
+        size,
+        size,
+    ) orelse {
+        c.SDL_Log("Could not create octagon texture: %s\n", c.SDL_GetError());
+        return error.SDLInitFailed;
+    };
+    if (!c.SDL_UpdateTexture(texture, null, &pixels, size * @sizeOf(Colour)) or
+        !c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_BLEND) or
+        !c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST) or
+        !c.SDL_SetRenderTextureAddressMode(renderer, c.SDL_TEXTURE_ADDRESS_CLAMP, c.SDL_TEXTURE_ADDRESS_CLAMP))
+    {
+        c.SDL_Log("Could not set up octagon texture: %s\n", c.SDL_GetError());
+        return error.SDLInitFailed;
+    }
+    return texture;
+}
+
 pub fn deinit(allocator: std.mem.Allocator) void {
+    c.SDL_DestroyTexture(octagon_mask);
     c.SDL_DestroyRenderer(renderer);
     c.SDL_DestroyWindow(window);
     c.SDL_Quit();
@@ -141,8 +171,14 @@ pub fn render(render_queue: []DrawCommand) !void {
     frameStart();
     for (render_queue) |cmd| {
         switch (cmd) {
-            .octagon => queueOctagon(cmd.octagon),
-            .regular_poly => queueRegularPoly(cmd.regular_poly),
+            .octagon => {
+                setBatchTexture(octagon_mask);
+                queueOctagon(cmd.octagon);
+            },
+            .regular_poly => {
+                setBatchTexture(null);
+                queueRegularPoly(cmd.regular_poly);
+            },
             .text => {
                 flushGeometry();
                 renderText(cmd.text);
@@ -152,11 +188,17 @@ pub fn render(render_queue: []DrawCommand) !void {
     frameEnd();
 }
 
+fn setBatchTexture(texture: ?*c.SDL_Texture) void {
+    if (texture == batch_texture) return;
+    flushGeometry();
+    batch_texture = texture;
+}
+
 fn flushGeometry() void {
     if (vertices.items.len == 0) return;
     _ = c.SDL_RenderGeometry(
         renderer,
-        null,
+        batch_texture,
         vertices.items.ptr,
         @intCast(vertices.items.len),
         indices.items.ptr,
@@ -223,15 +265,14 @@ fn getSdlFColour(col: Colour) c.SDL_FColor {
 
 fn queueOctagon(oct: OctagonInfo) void {
     const base: c_int = @intCast(vertices.items.len);
-    for (0..8) |i| {
-        var v: c.SDL_Vertex = undefined;
-        v.position.x = oct.centre[0] + oct.radius * OctagonInfo.vert_cos_thetas[i];
-        v.position.y = oct.centre[1] + oct.radius * OctagonInfo.vert_sin_thetas[i];
-        v.color = getSdlFColour(oct.colour);
-        vertices.appendAssumeCapacity(v);
-    }
-    for (OctagonInfo.poly_indexes) |i| {
-        indices.appendAssumeCapacity(base + i);
+    const colour = getSdlFColour(oct.colour);
+    for (OctagonInfo.triangle_verts, OctagonInfo.triangle_uvs, 0..) |p, uv, i| {
+        vertices.appendAssumeCapacity(.{
+            .position = .{ .x = oct.centre[0] + oct.radius * p[0], .y = oct.centre[1] + oct.radius * p[1] },
+            .color = colour,
+            .tex_coord = .{ .x = uv[0], .y = uv[1] },
+        });
+        indices.appendAssumeCapacity(base + @as(c_int, @intCast(i)));
     }
 }
 

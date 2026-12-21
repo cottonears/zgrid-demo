@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     var draw_b = try DrawList.initCapacity(arena, num_balls + 8);
     defer draw_b.deinit(arena);
 
-    const max_verts = num_balls * 8 + 128;
+    const max_verts = num_balls * 3 + 128;
     try sdl.init(arena, max_verts, "zgrid-demo", disp_width, disp_height);
     defer sdl.deinit(arena);
     const state_workers: u16 = @max(1, @as(u16, @truncate(try std.Thread.getCpuCount() -| 1)));
@@ -108,17 +108,17 @@ fn update(io: std.Io, state: *State, random: std.Random, paused: bool, draw_list
                 const d = Vec2f{ mean_radius * std.math.cos(angle), mean_radius * std.math.sin(angle) };
                 const c = Vec2f{ x_off, radius };
                 const b = zgrid.Ball2f{ .centre = c, .radius = radius };
-                const index = state.addBall(b, c - d) orelse break;
-                ball_cols[index] = colour;
+                const id = state.addBall(b, c - d) orelse break;
+                ball_cols[id] = colour;
             }
         }
         try state.step(io);
     }
     // translate to draw commands
     draw_list.clearRetainingCapacity();
-    for (state.balls[0..state.ball_count], ball_cols[0..state.ball_count]) |ball, colour| {
+    for (state.balls[0..state.ball_count], state.ball_ids[0..state.ball_count]) |ball, id| {
         draw_list.appendAssumeCapacity(.{
-            .octagon = .{ .colour = colour, .centre = ball.centre, .radius = ball.radius },
+            .octagon = .{ .colour = ball_cols[id], .centre = ball.centre, .radius = ball.radius },
         });
     }
     if (state.explosion) |explosion| {
