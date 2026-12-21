@@ -22,6 +22,8 @@ const sub_dt: f32 = 0.016667 / @as(f32, substeps);
 const no_pair = std.math.maxInt(PairIndex);
 const pairs_per_task = 16_384;
 const strips_per_bg_worker = 4;
+const balls_per_task = 8_192;
+const reorder_interval = 8; // steps between sorting balls into spatial order
 
 pub const Explosion = struct {
     boundary: Ball2f,
@@ -32,6 +34,11 @@ pub const State = struct {
     world_size: Vec2f,
     balls: []Ball2f,
     prev_centres: []Vec2f,
+    ball_ids: []ClientId, // stable IDs (in order of creation); balls are moved by reorder
+    spare_balls: []Ball2f, // the spare buffers are swapped with their counterparts by reorder
+    spare_centres: []Vec2f,
+    spare_ids: []ClientId,
+    steps_since_reorder: u32 = 0,
     ball_indexes: []ClientId,
     ball_count: usize = 0,
     max_ball_radius: f32 = 0,
@@ -59,6 +66,14 @@ pub const State = struct {
         errdefer allocator.free(balls);
         const prev_centres = try allocator.alloc(Vec2f, max_balls);
         errdefer allocator.free(prev_centres);
+        const ball_ids = try allocator.alloc(ClientId, max_balls);
+        errdefer allocator.free(ball_ids);
+        const spare_balls = try allocator.alloc(Ball2f, max_balls);
+        errdefer allocator.free(spare_balls);
+        const spare_centres = try allocator.alloc(Vec2f, max_balls);
+        errdefer allocator.free(spare_centres);
+        const spare_ids = try allocator.alloc(ClientId, max_balls);
+        errdefer allocator.free(spare_ids);
         const ball_indexes = try allocator.alloc(ClientId, max_balls);
         errdefer allocator.free(ball_indexes);
         const overlaps = try allocator.alloc([2]ClientId, 8 * @as(usize, max_balls));
@@ -74,6 +89,10 @@ pub const State = struct {
             .world_size = world_size,
             .balls = balls,
             .prev_centres = prev_centres,
+            .ball_ids = ball_ids,
+            .spare_balls = spare_balls,
+            .spare_centres = spare_centres,
+            .spare_ids = spare_ids,
             .ball_indexes = ball_indexes,
             .tree = tree,
             .overlap_buf = overlaps,
@@ -90,17 +109,23 @@ pub const State = struct {
         self.tree.deinit(allocator);
         allocator.free(self.balls);
         allocator.free(self.prev_centres);
+        allocator.free(self.ball_ids);
+        allocator.free(self.spare_balls);
+        allocator.free(self.spare_centres);
+        allocator.free(self.spare_ids);
         allocator.free(self.ball_indexes);
         allocator.free(self.overlap_buf);
         allocator.free(self.pair_next);
         allocator.free(self.strip_heads);
     }
 
+    /// Adds a ball and returns its ID (which can be matched against ball_ids later).
     pub fn addBall(self: *State, ball: Ball2f, prev_centre: Vec2f) ?usize {
         if (self.ball_count >= self.balls.len) return null;
         const i = self.ball_count;
         self.balls[i] = ball;
         self.prev_centres[i] = prev_centre;
+        self.ball_ids[i] = @intCast(i);
         self.ball_indexes[i] = @intCast(i);
         self.max_ball_radius = @max(self.max_ball_radius, ball.radius);
         self.ball_count += 1;
@@ -108,8 +133,10 @@ pub const State = struct {
     }
 
     pub fn step(self: *State, io: std.Io) !void {
+        self.steps_since_reorder += 1;
+        if (self.steps_since_reorder >= reorder_interval) self.reorder();
         for (0..substeps) |_| {
-            self.integrate();
+            try self.integrateParallel(io);
             self.tree.clear();
             try self.tree.add(self.balls[0..self.ball_count], self.ball_indexes[0..self.ball_count]);
             try self.tree.buildParallel(io);
@@ -136,10 +163,41 @@ pub const State = struct {
         }
     }
 
-    fn integrate(self: *State) void {
+    /// Moves balls into the order they were stored in by the tree during the previous step.
+    /// This keeps neighbouring balls close in memory, which reduces cache misses.
+    fn reorder(self: *State) void {
+        if (!self.tree.bounds_valid) return;
+        self.steps_since_reorder = 0;
+        const n = self.tree.num_volumes; // any balls added since the last step stay in place
+        for (self.tree.leaf_ids[0..n], 0..) |src, dst| {
+            self.spare_balls[dst] = self.balls[src];
+            self.spare_centres[dst] = self.prev_centres[src];
+            self.spare_ids[dst] = self.ball_ids[src];
+        }
+        @memcpy(self.spare_balls[n..self.ball_count], self.balls[n..self.ball_count]);
+        @memcpy(self.spare_centres[n..self.ball_count], self.prev_centres[n..self.ball_count]);
+        @memcpy(self.spare_ids[n..self.ball_count], self.ball_ids[n..self.ball_count]);
+        std.mem.swap([]Ball2f, &self.balls, &self.spare_balls);
+        std.mem.swap([]Vec2f, &self.prev_centres, &self.spare_centres);
+        std.mem.swap([]ClientId, &self.ball_ids, &self.spare_ids);
+    }
+
+    fn integrateParallel(self: *State, io: std.Io) !void {
+        const n = self.ball_count;
+        const num_tasks = @max(1, @min(self.worker_count, n / balls_per_task));
+        var group: std.Io.Group = .init;
+        errdefer group.cancel(io);
+        for (1..num_tasks) |i| {
+            group.async(io, integrate, .{ self, n * i / num_tasks, n * (i + 1) / num_tasks });
+        }
+        self.integrate(0, n / num_tasks);
+        try group.await(io);
+    }
+
+    fn integrate(self: *State, start: usize, end: usize) void {
         const accel = gravity * @as(Vec2f, @splat(sub_dt * sub_dt));
         const world_size = self.world_size;
-        for (self.balls[0..self.ball_count], self.prev_centres[0..self.ball_count]) |*ball, *prev| {
+        for (self.balls[start..end], self.prev_centres[start..end]) |*ball, *prev| {
             const radius = ball.radius;
             const last_centre: Vec2f = ball.centre;
             var disp = last_centre - prev.* + accel;
